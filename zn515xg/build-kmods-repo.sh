@@ -17,13 +17,15 @@
 #
 set -e
 
-P=${1:-$(cd "$(dirname "$0")/.." && pwd)}
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+P=${1:-$(cd "$SCRIPT_DIR/.." && pwd)}
 A=$P/staging_dir/host/bin/apk
 SRC=$P/bin/targets/airoha/an7581/packages
 OUT=$P/files/www/kmods
 SEC=$P/private-key.pem
-BUILTIN=$P/zn515xg/kmods-builtin-ko.txt
-FILTER=$P/zn515xg/kmod-filter.py
+BUILTIN=$SCRIPT_DIR/kmods-builtin-ko.txt
+FILTER=$SCRIPT_DIR/kmod-filter.py
+OVERLAY=$SCRIPT_DIR/overlay
 
 [ -x "$A" ]   || { echo "找不到 apk 工具: $A" >&2; exit 1; }
 [ -f "$SEC" ] || { echo "找不到签名私钥: $SEC" >&2; exit 1; }
@@ -68,6 +70,12 @@ else
 	exit 1
 fi
 
+echo "== 写入 APK 软件源与公钥覆盖层 =="
+mkdir -p "$P/files/etc/apk/repositories.d" "$P/files/etc/apk/keys"
+install -m 0644 "$OVERLAY/etc/apk/repositories.d/distfeeds.list" "$P/files/etc/apk/repositories.d/distfeeds.list"
+install -m 0644 "$OVERLAY/etc/apk/repositories.d/customfeeds.list" "$P/files/etc/apk/repositories.d/customfeeds.list"
+install -m 0644 "$OVERLAY/etc/apk/keys/immortalwrt-snapshots.pem" "$P/files/etc/apk/keys/immortalwrt-snapshots.pem"
+
 SZ=$(du -sb "$OUT" | cut -f1)
 CNT=$(ls "$OUT"/*.apk | wc -l)
 IDX=$(stat -c%s "$OUT/packages.adb")
@@ -78,3 +86,6 @@ echo "  目录   : $OUT"
 echo "  包数   : $CNT"
 echo "  索引   : $IDX 字节"
 echo "  总体积 : $((SZ / 1048576)).$(( (SZ % 1048576) * 10 / 1048576 )) MiB"
+echo "  软件源 : $P/files/etc/apk/repositories.d/distfeeds.list"
+echo "  离线源 : $P/files/etc/apk/repositories.d/customfeeds.list"
+echo "  公钥   : $P/files/etc/apk/keys/immortalwrt-snapshots.pem"

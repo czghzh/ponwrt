@@ -3,7 +3,7 @@
 面向 **ZNXT ZN515XG-D**（Airoha AN7581 / EN7581）保留的两项配置与脚本：
 
 1. **内核：BTF 与 DAED 需要的模块**
-2. **kmod 离线源**
+2. **kmod 离线源与 APK 软件源**
 
 编译产物不是必需品：`.config`、`files/`、`feeds/`、`build_dir/` 都在 `.gitignore` 里，
 仓库只放源码。
@@ -17,7 +17,7 @@
 cat zn515xg/config.diffconfig >> .config    # 首次，或追加到现有 .config 之后
 make defconfig
 make package/compile -j$(nproc)
-./zn515xg/build-kmods-repo.sh              # kmod-filter 裁剪 → 收集到 files/www/kmods/ → 生成签名索引 → 验签
+./zn515xg/build-kmods-repo.sh              # kmod-filter 裁剪 → 写入 files/www/kmods/ 与 files/etc/apk/ → 验签
 make world -j$(nproc)
 ```
 
@@ -100,19 +100,21 @@ CONFIG_KERNEL_PERF_EVENTS=y
 
 ---
 
-## 2. kmod 离线源
+## 2. kmod 离线源与 APK 软件源
+
+### 2.1 本机 kmod 离线源
 
 固件里 `/www/kmods/` 放一份已签名的 apk 仓库，设备上
-`/etc/apk/repositories.d/customfeeds.list` 默认就指向 `http://127.0.0.1/kmods/packages.adb`。
+`/etc/apk/repositories.d/customfeeds.list` 指向 `http://127.0.0.1/kmods/packages.adb`。
 
 `CONFIG_ALL_KMODS=y` 让所有 kmod 默认 `=m`（只编成 apk、不进固件），
-再用脚本把它们收进 `files/www/kmods/`（`files/` 被 gitignore，不进仓库）：
+再用脚本把它们收进 `files/www/kmods/`，同时把软件源和公钥覆盖层写入 `files/etc/apk/`（`files/` 被 gitignore，不进仓库）：
 
 ```sh
-./zn515xg/build-kmods-repo.sh      # kmod-filter 裁剪 → 收集 → 生成签名索引 → 验签
+./zn515xg/build-kmods-repo.sh      # kmod-filter 裁剪 → 收集 → 生成签名索引 → 验签 → 写入 APK 软件源与公钥
 ```
 
-### 裁剪：1204 → 614
+#### 裁剪：1204 → 614
 
 `kmod-filter.py` 按**板载硬件画像**挑选，而不是简单拉黑几个型号：
 
@@ -132,7 +134,7 @@ CONFIG_KERNEL_PERF_EVENTS=y
 40.5 MiB，也能刷（fit 分区 64.3 MiB），但塞了一堆本板永远用不到的驱动。
 **注意别写成 `kmod-mt79*`**，会误伤板载的 mt7915。
 
-### 签名：只签索引，不要签包
+#### 签名：只签索引，不要签包
 
 `packages.adb` 用根目录的 `private-key.pem` 签，对应设备固件自带的
 `/etc/apk/keys/public-key.pem`，所以刷完机 `apk update` 直接就是可信源。
@@ -146,7 +148,63 @@ CONFIG_KERNEL_PERF_EVENTS=y
    索引正常生成，但里面没有 `# sig` 块。校验办法：
    `apk adbdump packages.adb | grep '^# sig'`。
 
-### 三个连不通的源
+### 2.2 APK 在线软件源与公钥配置
+
+在线软件源预置在 `zn515xg/overlay/etc/apk/` 下，运行 `./zn515xg/build-kmods-repo.sh` 时会自动复制到 `files/etc/apk/` 打包进固件（也可以手动 `cp -r zn515xg/overlay/* files/`）：
+
+- **`/etc/apk/repositories.d/distfeeds.list`**（直接指向北大 ImmortalWrt `aarch64_cortex-a53` 软件源，避免远端不存在的 `targets/airoha/an7581` 与自定义 feed 报 404）：
+
+  ```text
+  https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/base/packages.adb
+  https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/luci/packages.adb
+  https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/packages/packages.adb
+  https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/routing/packages.adb
+  https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/telephony/packages.adb
+  ```
+
+- **`/etc/apk/repositories.d/customfeeds.list`**（指向设备本机 kmod 离线源）：
+
+  ```text
+  http://127.0.0.1/kmods/packages.adb
+  ```
+
+- **`/etc/apk/keys/immortalwrt-snapshots.pem`**（ImmortalWrt snapshots 仓库签名公钥，用于校验上述北大镜像源 `packages.adb`）：
+
+  ```pem
+  -----BEGIN PUBLIC KEY-----
+  MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4gEuRXAk4+ArZvB5VKgE/o9zrxif
+  a+38TgvDUZuoAp4x2rya/uVUJvSCkTHxR5gjqstI9W60dRnWErT44Uu0nw==
+  -----END PUBLIC KEY-----
+  ```
+
+### 2.3 设备端直接替换命令（已刷机设备）
+
+如果设备上已经运行旧配置，可直接通过 SSH 写入上述软件源与公钥并刷新索引：
+
+```sh
+cat <<'EOF' > /etc/apk/repositories.d/distfeeds.list
+https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/base/packages.adb
+https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/luci/packages.adb
+https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/packages/packages.adb
+https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/routing/packages.adb
+https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/telephony/packages.adb
+EOF
+
+cat <<'EOF' > /etc/apk/repositories.d/customfeeds.list
+http://127.0.0.1/kmods/packages.adb
+EOF
+
+cat <<'EOF' > /etc/apk/keys/immortalwrt-snapshots.pem
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4gEuRXAk4+ArZvB5VKgE/o9zrxif
+a+38TgvDUZuoAp4x2rya/uVUJvSCkTHxR5gjqstI9W60dRnWErT44Uu0nw==
+-----END PUBLIC KEY-----
+EOF
+
+apk update
+```
+
+### 2.4 三个连不通的编译期 feed
 
 `pon_drivers` / `pon_userspace` / `video` 三个 feed 在设备上 wget 一律 error 8
 （`packages.adb: unexpected end of file`），所以 `.config` 里把它们由 `y` 改成 `m`：
@@ -157,22 +215,10 @@ CONFIG_FEED_pon_drivers=m
 CONFIG_FEED_pon_userspace=m
 ```
 
-`include/feeds.mk` 的 `$(if $(filter m,$(CONFIG_FEED_$(feed))),# )` 会在 `distfeeds.list`
-里给这三行加 `# ` 注释掉。
+`include/feeds.mk` 的 `$(if $(filter m,$(CONFIG_FEED_$(feed))),# )` 会在构建默认 `distfeeds.list`
+时给这三行加 `# ` 注释掉。
 
 **只能改 `y`→`m`，绝不能从 `feeds.conf` 里删掉这几行**：`pon_drivers` 提供
 airoha 的驱动包，删了 feed 之后 `make world` 找不到包，固件会缺驱动直接变砖。
 
 设备上装包前先跑一次 `apk update`（`/var` 是 tmpfs，重启后索引缓存为空）。
-
-编译时帮用户软件源改成：
-https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/base/packages.adb
-https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/luci/packages.adb
-https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/packages/packages.adb
-https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/routing/packages.adb
-https://mirrors.pku.edu.cn/immortalwrt/snapshots/packages/aarch64_cortex-a53/telephony/packages.adb
-
------BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4gEuRXAk4+ArZvB5VKgE/o9zrxif
-a+38TgvDUZuoAp4x2rya/uVUJvSCkTHxR5gjqstI9W60dRnWErT44Uu0nw==
------END PUBLIC KEY-----
