@@ -1,6 +1,7 @@
 # NOTES —— 排障记录与判据
 
-这里记的是「下次会再遇到、当时花了时间才想明白」的东西。改动本身见 `README.md`。
+这里记的是与 BTF/DAED 内核模块及 kmod 离线源相关的「下次会再遇到、当时花了时间才想明白」的东西。
+说明本身见 `README.md`。
 
 ---
 
@@ -9,15 +10,14 @@
 2026-10-30 犯过一次：看到设备 `df` 里 `/rom` 只有 11.0M 且 100% 占满，
 就断言「57 MiB 的 kmod 仓库塞不进固件，只能放 overlay」。
 
-错。`/rom` 是**当前这版镜像**的 squashfs 大小，不是容量上限。判据应该是：
+错。`/rom` 是**当前这版镜像**的 squashfs 大小，不是容量上限。实际容量上限应看设备：
 
-| 看什么 | 在哪看 |
-|---|---|
-| 镜像里 rootfs 实际多大 | `./zn515xg/fitls.py xxx.itb` 的 `rootfs-1` 行 |
-| 分区能装多大 | 设备 `cat /proc/mtd`（本机 ubi 0x0ffe0000 ≈ 255 MiB）、`df -h /overlay` |
+```sh
+cat /proc/mtd      # 本机 ubi 0x0ffe0000 ≈ 255 MiB
+df -h /overlay
+```
 
-同一台机器上历史固件的 rootfs-1 就有 53,526,528 B（51 MiB），里面塞了 1189 个 kmod。
-**先翻一翻手上有没有旧固件可以 `fitls.py` 对一下，比推理快。**
+同一台机器上历史固件的 rootfs 就有 53,526,528 B（51 MiB），里面塞了 1189 个 kmod。
 
 ---
 
@@ -35,7 +35,7 @@
   ```
 
   - `--allow-untrusted`：让未签名的包能进索引
-  - `--keys-dir`：**少不得**。少了签名会静默丢弃，退出码照样 0
+  - `--keys-dir`：**少不得**。少了签名会静默丢弃，退出码照样是 0
   - 校验：`apk adbdump packages.adb | grep '^# sig'`，必须有一行
 - 密钥必须是 **EC P-256**（`openssl ecparam -name prime256v1`），RSA 会被判 UNTRUSTED。
   设备 `/etc/apk/keys/*.pem` 都是 178 字节的 EC 公钥，照着对。
@@ -60,30 +60,7 @@ modprobe veth && ip link add tv0 type veth peer name tv1 && ip link del tv0
 
 ---
 
-## 4. 增量编译很快，别怕重跑
-
-改了 `files/` 或 `.config` 之后 `make world` 是增量，本机实测 1.5～2 分钟：
-
-```sh
-export PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'shim/safe-bin' | paste -sd:)
-make world -j$(nproc)
-```
-
-**PATH 里必须踢掉 `shim/safe-bin`**，否则会串到别的工具链。
-
-编完用两条判据收尾：
-
-```sh
-ls -l build_dir/target-*/linux-*/Image        # 应约 16.8～20 MiB
-./zn515xg/fitls.py bin/targets/airoha/an7581/*sysupgrade.itb   # kernel-1 应约 7～8 MiB
-```
-
-`Image` 上百 MiB 说明 initramfs 版内核把正常的内核覆盖了（本分支已关
-`CONFIG_TARGET_ROOTFS_INITRAMFS`，正常不会遇到）。
-
----
-
-## 5. 本板硬件画像（裁剪/排障都用得上）
+## 4. 本板硬件画像（`kmod-filter.py` 裁剪依据）
 
 ```
 model      ZNXT ZN515XG-D
@@ -104,11 +81,3 @@ lsmod | grep -E 'mt7|t76'
 for d in /sys/bus/pci/devices/*; do echo -n "$d "; cat $d/vendor $d/device; done
 tr -d '\0' < /proc/device-tree/compatible
 ```
-
----
-
-## 6. 改构建行为之前，先搜一下树里有没有现成脚本
-
-`zn515xg/` 下已经有 `apply-patches.sh`、`build-kmods-repo.sh`、`fitls.py`。
-这次花了半天从头写 kmod 收集逻辑，最后发现前人早就写好了一个能跑的版本，
-只是排除规则比较粗。**先 `grep`/`ls`，再动手。**
