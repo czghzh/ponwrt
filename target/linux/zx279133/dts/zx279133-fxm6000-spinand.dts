@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279133.dtsi"
+
+/*
+ * CMCC FXM6000, SPI-NAND board VID 0x01080281 (V6.0).
+ * Seventh-stage read-only probe, NOT the upstream Denali NAND board VID 0x01080481.
+ * Partition offsets derive from stock U-Boot mtd list, not from another board.
+ * PON, companion and external 2.5G PHY remain disabled.
+ */
+/ {
+	model = "CMCC FXM6000 SPI-NAND 01080281 (GE and PCIe RAM probe)";
+	compatible = "cmcc,fxm6000-spinand", "zte,zx279133";
+
+	aliases {
+		serial0 = &uart0;
+		led-boot = &fxm_power;
+		led-failsafe = &fxm_power;
+		led-running = &fxm_power;
+		led-upgrade = &fxm_power;
+	};
+
+	/* Exact board OEM zxic,zx-leds GPIOs, active-low; keep three
+	 * hardware-driven internal GE lamps untouched, LAN1 uses PHY LED0.
+	 * Optical/phone/WPS/net/FTTR status remains off until supported.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		fxm_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio0 63 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&gpio0 34 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-net {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+			gpios = <&gpio0 28 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio0 65 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy1tpt";
+			default-state = "off";
+		};
+		led-wps {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-usb {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio0 38 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-phone {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+		led-fttr {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fttr";
+			gpios = <&gpio0 27 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "console=ttyAMA0,115200n8 earlycon=pl011,0x10d0d000";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Exact WOE reservation in stock selected FDT and U-Boot LMB. */
+		woe_rsv: woe@91000000 {
+			reg = <0x0 0x91000000 0x0 0x02200000>;
+			no-map;
+		};
+
+		/* Isolated IDM DMA pool, same non-overlapping address as G7615AV5. */
+		idm_rsv: idm-dma@9c000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x9c000000 0x0 0x01000000>;
+			reusable;
+		};
+
+		/* Secure monitor reserve also used by PonWRT ZX279133 boards. */
+		secmon@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* Stock selected FDT confirms both xHCI controllers are enabled. */
+&usb0 {
+	status = "okay";
+};
+
+&usb1 {
+	status = "okay";
+};
+
+/* The existing bootloader leaves the SPI pinmux configured. Do not
+ * copy unrelated G7611V2 raw pinmux init values. First verify JEDEC/ECC. */
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "kernel0";
+				reg = <0x00200000 0x02000000>;
+				read-only;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+				read-only;
+			};
+
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			partition@4c00000 {
+				label = "usercfg";
+				reg = <0x04c00000 0x00800000>;
+				read-only;
+			};
+
+			partition@5400000 {
+				label = "middleware";
+				reg = <0x05400000 0x00400000>;
+				read-only;
+			};
+
+			partition@5800000 {
+				label = "wlan";
+				reg = <0x05800000 0x00400000>;
+				read-only;
+			};
+
+			partition@5c00000 {
+				label = "phoneapp0";
+				reg = <0x05c00000 0x00200000>;
+				read-only;
+			};
+
+			partition@5e00000 {
+				label = "phoneapp1";
+				reg = <0x05e00000 0x00200000>;
+				read-only;
+			};
+
+			partition@6000000 {
+				label = "osgi0";
+				reg = <0x06000000 0x02d00000>;
+				read-only;
+			};
+
+			partition@8d00000 {
+				label = "osgi1";
+				reg = <0x08d00000 0x02d00000>;
+				read-only;
+			};
+
+			partition@ba00000 {
+				label = "plugin_data";
+				reg = <0x0ba00000 0x03b60000>;
+				read-only;
+			};
+
+			partition@f560000 {
+				label = "GN25L95_datas";
+				reg = <0x0f560000 0x000a0000>;
+				read-only;
+			};
+
+			partition@f600000 {
+				label = "reserved-tail";
+				reg = <0x0f600000 0x00a00000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/* Internal GE PHYs only: the FXM6000 reference and ZX279133 G7615AV5
+ * agree on ports 1..3, MDIO 11..13 and GMII. No external reset GPIO,
+ * companion/miniOLT initialization is passed at this stage. */
+&eth {
+	status = "okay";
+	/* Board-specific read-only identification resources. OEM pinmux and
+	 * MDIO1 addresses match the original selected FDT. SSP0 max 5MHz. */
+	reg = <0x0 0x19000000 0x0 0x400000>,
+	      <0x0 0x18000000 0x0 0x200000>,
+	      <0x0 0x1a000000 0x0 0x2000000>,
+	      <0x0 0x16100000 0x0 0x100000>,
+	      <0x0 0x15400000 0x0 0x500000>,
+	      <0x0 0x14f01000 0x0 0x001000>,
+	      <0x0 0x14f05000 0x0 0x001000>,
+	      <0x0 0x10e10000 0x0 0x001000>,
+	      <0x0 0x14f02000 0x0 0x001000>,
+	      <0x0 0x10e20000 0x0 0x001000>;
+	reg-names = "nppt", "pps", "xpcs", "serdes",
+		    "gephy", "mdio", "ssp0", "topcrm", "mdio1-probe", "pinmux-probe";
+	clocks = <&lsp1crpm 0x01>, <&lsp1crpm 0x02>,
+		 <&lsp1crpm 0x0d>, <&lsp1crpm 0x0e>,
+		 <&topcrm 0x38>, <&topcrm 0x39>,
+		 <&topcrm 0x3a>, <&topcrm 0x3b>,
+		 <&topcrm 0x40>, <&topcrm 0x41>, <&topcrm 0x42>,
+		 <&topcrm 0x43>, <&topcrm 0x44>, <&topcrm 0x45>,
+		 <&topcrm 0x46>, <&topcrm 0x47>, <&topcrm 0x48>,
+		 <&topcrm 0x49>, <&topcrm 0x4a>,
+	         <&lsp1crpm 0x04>, <&lsp1crpm 0x05>;
+	clock-names = "mdio_wclk", "mdio_pclk",
+		      "ssp0_wclk", "ssp0_pclk",
+		      "pon_serdes_pclk", "gephy_pclk",
+		      "serdes_pclk", "serdes_50m",
+		      "pon_idm", "pon_tm", "pon_pclk",
+		      "pon_core", "pon_synce", "pon_smac",
+		      "pon_rgmii", "pon_woe0", "pon_woe1",
+		      "pon_1m", "pon_mac", "mdio1_wclk", "mdio1_pclk";
+	assigned-clocks = <&lsp1crpm 0x0c>;
+	assigned-clock-rates = <5000000>;
+	/* FXM6000 reference NPPT is noncoherent; stage 3 verified.
+	 * IDM completes TX descriptors but no SIPC/PPU egress counters
+	 * move on this bootloader. Use Linux DMA cache maintenance;
+	 * do not program undocumented CCI syscon bits. */
+	/delete-property/ dma-coherent;
+	dma-noncoherent;
+	/* Stock WOE DDR and actual PCIe1 MT7916 BAR0, checked on device. */
+	memory-region = <&idm_rsv>, <&woe_rsv>;
+	zte,woe-pcie-bar0 = <0x30200000>;
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		gephy1: ethernet-phy@b {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <11>;
+		};
+
+		gephy2: ethernet-phy@c {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <12>;
+		};
+
+		gephy3: ethernet-phy@d {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <13>;
+		};
+	};
+
+	mdio1 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fxm_yt8821: ethernet-phy@5 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <5>;
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* Verified PHY5 and ZX279201 XMAC3 ethernet path, not PON. */
+		port@0 {
+			reg = <0>;
+			label = "lan1";
+			phy-mode = "2500base-x";
+			phy-handle = <&fxm_yt8821>;
+			zte,np-port = <5>;
+			zte,mac-id = <0>;
+			zte,is-xmac;
+			zte,miniolt-tpid = <0x0703>;
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan2";
+			phy-mode = "gmii";
+			phy-handle = <&gephy1>;
+			zte,np-port = <2>;
+			zte,mac-id = <1>;
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan3";
+			phy-mode = "gmii";
+			phy-handle = <&gephy2>;
+			zte,np-port = <3>;
+			zte,mac-id = <2>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan4";
+			phy-mode = "gmii";
+			phy-handle = <&gephy3>;
+			zte,np-port = <4>;
+			zte,mac-id = <3>;
+		};
+	};
+};
+
+/* Both PCIe hosts are enabled in the matched stock FDT and FXM6000
+ * hardware reference. First enumerate endpoints without binding a radio
+ * driver or asserting any unverified board-specific power/reset GPIO. */
+&pcie0 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+	/* Gen2 target and standard retrain did not establish Gen2 on
+	 * the actual board; retain verified Gen1 until PHY evidence. */
+	max-link-speed = <1>;
+};

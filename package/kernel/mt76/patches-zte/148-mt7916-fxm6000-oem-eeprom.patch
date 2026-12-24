@@ -1,0 +1,61 @@
+From: dot <dot@users.noreply.github.com>
+Subject: [PATCH] wifi: mt7915: load FXM6000 OEM EEPROM without generic fallback
+
+--- a/mt7915/eeprom.c
++++ b/mt7915/eeprom.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2020 MediaTek Inc. */
+ 
+ #include <linux/firmware.h>
++#include <linux/of.h>
+ #include <linux/of.h>
+ #include <linux/moduleparam.h>
+ #include "mt7915.h"
+@@ -233,6 +234,37 @@
+ 	return 0;
+ }
+ 
++/* This board stores a per-unit EEPROM file inside the original read-only
++ * WLAN JFFS2 partition, not as a raw MTD offset. Never fall back to the
++ * generic template or eFuse on this unverified calibration path. */
++static int mt7916_fxm6000_read_eeprom(struct mt7915_dev *dev, u16 size)
++{
++	const struct firmware *fw;
++	int ret;
++
++	ret = request_firmware(&fw, "mediatek/fxm6000/MT7916_EEPROM.bin",
++			       dev->mt76.dev);
++	if (ret)
++		return ret == -EINVAL ? -EBADMSG : ret;
++
++	if (size != __MT_EE_MAX_V2 || fw->size != 0xa0000 ||
++	    get_unaligned_le16(fw->data) != 0x7916 ||
++	    !is_valid_ether_addr(fw->data + MT_EE_MAC_ADDR) ||
++	    fw->data[MT_EE_DO_PRE_CAL_V2]) {
++		ret = -EBADMSG;
++		goto out;
++	}
++
++	memcpy(dev->mt76.eeprom.data, fw->data, size);
++	dev->flash_mode = true;
++	dev_info(dev->mt76.dev, "loaded FXM6000 OEM MT7916 calibration\n");
++	ret = 0;
++
++out:
++	release_firmware(fw);
++	return ret;
++}
++
+ static int mt7915_eeprom_load(struct mt7915_dev *dev)
+ {
+ 	int ret;
+@@ -241,6 +273,9 @@
+ 	ret = mt76_eeprom_init(&dev->mt76, eeprom_size);
+ 	if (ret < 0)
+ 		return ret;
++
++	if (is_mt7916(&dev->mt76) && of_machine_is_compatible("cmcc,fxm6000-spinand"))
++		return mt7916_fxm6000_read_eeprom(dev, eeprom_size);
+ 
+ 	if (ret) {
+ 		dev->flash_mode = true;

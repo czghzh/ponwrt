@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# Copy calibration only from the actual immutable original WLAN partition.
+START=08
+start() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "cmcc,fxm6000-spinand" ] || return 0
+	local m found="" flags tmp dst size magic
+	for m in /sys/class/mtd/mtd[0-9]*; do
+		[ -f "$m/name" ] || continue
+		[ "$(cat "$m/name")" = wlan ] || continue
+		[ -z "$found" ] || return 1
+		found="${m##*/}"
+	done
+	[ -n "$found" ] || return 1
+	flags="$(cat "/sys/class/mtd/$found/flags")"
+	[ "$flags" = 0x0 ] || return 1
+	tmp="$(mktemp -d /tmp/fxm6000-wlan.XXXXXX)" || return 1
+	dst=/tmp/fxm6000-calibration/MT7916_EEPROM.bin
+	mkdir -p /tmp/fxm6000-calibration /lib/firmware/mediatek/fxm6000 || { rmdir "$tmp"; return 1; }
+	rm -f "$dst" "$dst.new" /lib/firmware/mediatek/fxm6000/MT7916_EEPROM.bin
+	if ! mount -t jffs2 -o ro "/dev/mtdblock${found#mtd}" "$tmp"; then
+		rmdir "$tmp"
+		return 1
+	fi
+	size="$(wc -c < "$tmp/MT7916_EEPROM.bin" 2>/dev/null)"
+	magic="$(hexdump -n 2 -e '1/2 "%04x"' "$tmp/MT7916_EEPROM.bin" 2>/dev/null)"
+	if [ "$size" = 655360 ] && [ "$magic" = 7916 ]; then
+		if ! cp "$tmp/MT7916_EEPROM.bin" "$dst.new" || ! chmod 600 "$dst.new" || ! mv -f "$dst.new" "$dst"; then
+			umount "$tmp"; rmdir "$tmp"; return 1
+		fi
+	else
+		umount "$tmp"; rmdir "$tmp"; return 1
+	fi
+	umount "$tmp" || return 1
+	rmdir "$tmp"
+	[ "$(wc -c < "$dst" 2>/dev/null)" = 655360 ] || return 1
+	ln -sf "$dst" /lib/firmware/mediatek/fxm6000/MT7916_EEPROM.bin
+}

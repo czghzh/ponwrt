@@ -72,6 +72,18 @@ zte_paramtag_read_mac() {
 board_config_update
 
 case "$(board_name)" in
+cmcc,fxm6000-spinand)
+	# Only the three internal GE ports are verified for this board.
+	ucidef_set_interface_lan "lan2 lan3 lan4"
+	lan_mac=$(zte_paramtag_read_mac)
+	case "$lan_mac" in
+	00:00:00:00:00:00) ;;
+	?[02468ace]:??:??:??:??:??)
+		ucidef_set_label_macaddr "$lan_mac"
+		ucidef_set_interface_macaddr "lan" "$lan_mac"
+		;;
+	esac
+	;;
 zte,g7611v2|\
 zte,g7615av5)
 	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"

@@ -2364,6 +2364,294 @@ static int zx279133_chip201_probe_sig(struct zx279132_eth *eth,
 	return ret ?: -ENODEV;
 }
 
+/* Native MDIO transactions based on fxfall/ZWRT a73ee058,
+ * target/linux/zte/patches-7.3/250-mdio-zx279133.patch (GPL-2.0-only).
+ * This FXM6000 probe only issues identification reads to PHY address 5.
+ * No PHY write, GPIO reset, power or companion port configuration. */
+static int fxm6000_mdio1_transfer(void __iomem *base, u32 control)
+{
+	u32 status;
+	int ret;
+
+	writel(0, base + MDIO_STAT);
+	writel(control | BIT(14), base + MDIO_CMD);
+	ret = readl_poll_timeout(base + MDIO_STAT, status, status & BIT(0),
+				 50, 10000);
+	writel(0, base + MDIO_STAT);
+	writel(control, base + MDIO_CMD);
+	return ret;
+}
+
+static int fxm6000_mdio1_id_read(void __iomem *base, bool c45, int reg)
+{
+	u32 control;
+	int ret;
+
+	if (reg != MII_PHYSID1 && reg != MII_PHYSID2)
+		return -EINVAL;
+	if (c45) {
+		/* Address phase, MMD 1 (PMA/PMD), then read only. */
+		control = readl(base + MDIO_CMD) & ~(GENMASK(11, 0) | BIT(14));
+		control |= BIT(13) | BIT(12) | (5U << 5) | 1U;
+		writel(reg, base + MDIO_ADDR);
+		ret = fxm6000_mdio1_transfer(base, control);
+		if (ret)
+			return ret;
+		control |= 3U << 10;
+	} else {
+		control = BIT(12) | (2U << 10) | (5U << 5) | reg;
+	}
+	ret = fxm6000_mdio1_transfer(base, control);
+	return ret ?: (int)(readl(base + MDIO_RDATA) & 0xffffU);
+}
+
+/* Independent MDIO1 bus for the verified native Motorcomm YT8821.
+ * The PHY library serializes its transactions. Permit only the actual
+ * address 5, avoiding the unrelated PHYs on GE MDIO0. */
+static int fxm6000_mdio1_c22(struct mii_bus *bus, int addr, int reg,
+			     bool write, u16 val)
+{
+	void __iomem *base = bus->priv;
+	u32 control;
+	int ret;
+
+	if (addr != 5 || reg < 0 || reg > 31)
+		return -EINVAL;
+	control = BIT(12) | ((write ? 1U : 2U) << 10) | (5U << 5) | reg;
+	if (write)
+		writel(val, base + MDIO_WDATA);
+	ret = fxm6000_mdio1_transfer(base, control);
+	if (ret || write)
+		return ret;
+	return readl(base + MDIO_RDATA) & 0xffffU;
+}
+
+static int fxm6000_mdio1_c45(struct mii_bus *bus, int addr, int devnum,
+			     int reg, bool write, u16 val)
+{
+	void __iomem *base = bus->priv;
+	u32 control;
+	int ret;
+
+	if (addr != 5 || devnum < 0 || devnum > 31 || reg < 0 || reg > 0xffff)
+		return -EINVAL;
+	control = readl(base + MDIO_CMD) & ~(GENMASK(11, 0) | BIT(14));
+	control |= BIT(13) | BIT(12) | (5U << 5) | devnum;
+	if (write)
+		writel(val, base + MDIO_WDATA);
+	writel(reg, base + MDIO_ADDR);
+	ret = fxm6000_mdio1_transfer(base, control);
+	if (ret)
+		return ret;
+	control |= (write ? 1U : 3U) << 10;
+	ret = fxm6000_mdio1_transfer(base, control);
+	if (ret || write)
+		return ret;
+	return readl(base + MDIO_RDATA) & 0xffffU;
+}
+
+static int fxm6000_mdio1_read(struct mii_bus *bus, int addr, int reg)
+{
+	return fxm6000_mdio1_c22(bus, addr, reg, false, 0);
+}
+
+static int fxm6000_mdio1_write(struct mii_bus *bus, int addr, int reg, u16 val)
+{
+	return fxm6000_mdio1_c22(bus, addr, reg, true, val);
+}
+
+static int fxm6000_mdio1_read_c45(struct mii_bus *bus, int addr, int devnum, int reg)
+{
+	return fxm6000_mdio1_c45(bus, addr, devnum, reg, false, 0);
+}
+
+static int fxm6000_mdio1_write_c45(struct mii_bus *bus, int addr, int devnum,
+				  int reg, u16 val)
+{
+	return fxm6000_mdio1_c45(bus, addr, devnum, reg, true, val);
+}
+
+static int fxm6000_mdio1_register(struct zx279132_eth *eth, void __iomem *base)
+{
+	struct device_node *np;
+	struct mii_bus *bus;
+	int ret;
+
+	np = of_get_child_by_name(eth->dev->of_node, "mdio1");
+	if (!np)
+		return -ENODEV;
+	bus = devm_mdiobus_alloc(eth->dev);
+	if (!bus) {
+		of_node_put(np);
+		return -ENOMEM;
+	}
+	bus->name = "fxm6000-mdio1";
+	bus->parent = eth->dev;
+	bus->priv = base;
+	bus->read = fxm6000_mdio1_read;
+	bus->write = fxm6000_mdio1_write;
+	bus->read_c45 = fxm6000_mdio1_read_c45;
+	bus->write_c45 = fxm6000_mdio1_write_c45;
+	bus->phy_mask = ~BIT(5);
+	snprintf(bus->id, MII_BUS_ID_SIZE, "%s-mdio1", dev_name(eth->dev));
+	ret = devm_of_mdiobus_register(eth->dev, bus, np);
+	of_node_put(np);
+	return ret;
+}
+
+/* Stock selected FDT explicitly routes these four pins to SSP0. The
+ * actual bootloader left mux=1 (masked value 0x541), while the OEM
+ * peripheral selection is 0. Only change that observed state for this
+ * identity transaction, then restore the exact masked fields. */
+static void fxm6000_ssp0_id_probe(struct zx279132_eth *eth,
+				 void __iomem *mux, u32 bank1)
+{
+	const u32 mask = 0xfc7U;
+	u32 chiptype = 0, xpcs2_id = 0, initial = bank1 & mask;
+	int ret;
+
+	if (!eth->ssp0 || (initial != 0 && initial != 0x541U))
+		return;
+	if (initial) {
+		writel(bank1 & ~mask, mux + 4);
+		if (readl(mux + 4) & mask)
+			goto restore;
+	}
+	ret = zx279133_chip201_probe_sig(eth, &chiptype, &xpcs2_id, 5, 10);
+	dev_info(eth->dev, "FXM6000 SSP0 identity only: ret=%d reg4c=0x%08x xpcs2_id=0x%08x\n",
+		 ret, chiptype, xpcs2_id);
+restore:
+	if (initial) {
+		writel((readl(mux + 4) & ~mask) | initial, mux + 4);
+		dev_info(eth->dev, "FXM6000 SSP0 pinmux restore: %#x\n",
+			 readl(mux + 4) & mask);
+	}
+}
+
+/* Keep only the verified SSP0 pin mux selected for the Ethernet
+ * companion. No GPIO reset, power control or mini-OLT init. The
+ * original state is restored on driver removal or any setup failure. */
+struct fxm6000_mux_state {
+	void __iomem *base;
+	u32 original;
+};
+
+static void fxm6000_restore_mux(void *data)
+{
+	struct fxm6000_mux_state *state = data;
+
+	writel((readl(state->base + 4) & ~0xfc7U) | state->original,
+	       state->base + 4);
+}
+
+static void fxm6000_disable_companion_macs(struct zx279132_eth *eth)
+{
+	void __iomem *xmac0 = eth->nppt + ZX_NPPT_XMAC_BASE(0);
+
+	set_clr_bits(xmac0 + 0x010, 0, BIT(0));
+	set_clr_bits(xmac0 + 0x000, 0, BIT(0));
+	zx279133_chip201_modify(eth, CHIP201_XMAC_REG(2, 0x010), 0, BIT(0));
+	zx279133_chip201_modify(eth, CHIP201_XMAC_REG(2, 0x000), 0, BIT(0));
+	zx279133_chip201_modify(eth, CHIP201_XMAC_REG(3, 0x010), 0, BIT(0));
+	zx279133_chip201_modify(eth, CHIP201_XMAC_REG(3, 0x000), 0, BIT(0));
+}
+
+static int fxm6000_prepare_2p5g(struct zx279132_eth *eth, void __iomem *mux,
+			       u32 bank1)
+{
+	struct fxm6000_mux_state *state;
+	u32 chiptype = 0, xpcs2_id = 0, c201_pcs = 0;
+	int ret;
+
+	if (!eth->ssp0 || !eth->xpcs || !eth->serdes ||
+	    ((bank1 & 0xfc7U) != 0 && (bank1 & 0xfc7U) != 0x541U))
+		return -ENODEV;
+	state = devm_kzalloc(eth->dev, sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+	state->base = mux;
+	state->original = bank1 & 0xfc7U;
+	writel(readl(mux + 4) & ~0xfc7U, mux + 4);
+	if (readl(mux + 4) & 0xfc7U) {
+		ret = -EIO;
+		goto restore;
+	}
+	ret = zx279133_chip201_probe_sig(eth, &chiptype, &xpcs2_id, 5, 10);
+	if (ret || chiptype != 0x201d0000U || xpcs2_id != 0xc2U) {
+		ret = ret ?: -ENODEV;
+		goto restore;
+	}
+	ret = zx279133_chip201_trunk_init(eth);
+	if (ret)
+		goto disable;
+	ret = zx279133_chip201_read(eth, CHIP201_PCS_LINK_REG, &c201_pcs);
+	if (ret || !(nppt_r(eth, 0x0084) & BIT(0)) || !(c201_pcs & BIT(0))) {
+		ret = ret ?: -ENOLINK;
+		goto disable;
+	}
+	ret = zx279133_chip201_xmac3_config(eth, ZX_RTL822X_SDS_2500BASEX,
+					    SPEED_2500, DUPLEX_FULL, false);
+	if (ret)
+		goto disable;
+	ret = devm_add_action(eth->dev, fxm6000_restore_mux, state);
+	if (ret)
+		goto disable;
+	eth->has_chip201 = true;
+	dev_info(eth->dev, "FXM6000 10G companion trunk verified, XMAC3 host 2500BASE-X ready\n");
+	return 0;
+disable:
+	fxm6000_disable_companion_macs(eth);
+restore:
+	fxm6000_restore_mux(state);
+	return ret;
+}
+
+static bool fxm6000_yt8821_port(struct zx279132_port *zp,
+			      struct phy_device *phydev)
+{
+	return of_machine_is_compatible("cmcc,fxm6000-spinand") &&
+	       zp->port_idx == 0 && phydev->phy_id == 0x4f51ea19U;
+}
+
+static void fxm6000_external_identity(struct zx279132_eth *eth,
+				      struct platform_device *pdev)
+{
+	void __iomem *mux, *mdio1;
+	u32 bank1, bank2;
+	int c22a, c22b, c45a, c45b, ret;
+
+	mux = devm_platform_ioremap_resource_byname(pdev, "pinmux-probe");
+	if (IS_ERR(mux))
+		return;
+	bank1 = readl(mux + 4);
+	bank2 = readl(mux + 8);
+	dev_info(eth->dev, "FXM6000 identity pinmux: SSP0=%#x MDIO1=%#x\n",
+		 bank1 & 0xfc7U, bank2 & 0xfU);
+	fxm6000_ssp0_id_probe(eth, mux, bank1);
+	if (bank2 & 0xfU)
+		return;
+	mdio1 = devm_platform_ioremap_resource_byname(pdev, "mdio1-probe");
+	if (IS_ERR(mdio1))
+		return;
+	c22a = fxm6000_mdio1_id_read(mdio1, false, MII_PHYSID1);
+	c22b = fxm6000_mdio1_id_read(mdio1, false, MII_PHYSID2);
+	c45a = fxm6000_mdio1_id_read(mdio1, true, MII_PHYSID1);
+	c45b = fxm6000_mdio1_id_read(mdio1, true, MII_PHYSID2);
+	dev_info(eth->dev, "FXM6000 MDIO1 PHY5 identity only: C22=%d:%d C45-MMD1=%d:%d\n",
+		 c22a, c22b, c45a, c45b);
+	/* Do not bind any PHY unless both independent ID reads agree. */
+	if (c22a != 0x4f51 || c22b != 0xea19 ||
+	    c45a != 0x4f51 || c45b != 0xea19)
+		return;
+	ret = fxm6000_mdio1_register(eth, mdio1);
+	dev_info(eth->dev, "FXM6000 YT8821 MDIO1 bus register: %d\n", ret);
+	if (!ret) {
+		ret = fxm6000_prepare_2p5g(eth, mux, bank1);
+		if (ret)
+			dev_warn(eth->dev, "FXM6000 LAN1 withheld: companion setup %d\n", ret);
+	}
+}
+
 static int zx279133_chip201_init(struct zx279132_eth *eth)
 {
 	u32 chiptype = 0, xpcs2_id = 0;
@@ -2484,6 +2772,70 @@ static int zx279132_rtl822x_init(struct phy_device *phydev)
 	return 0;
 }
 
+/* FXM6000's 2.5G RJ45 LED is driven by YT8821 LED0, not the SoC GE LED
+ * mux or RTL822x vendor MMDs.  The same PHY register mapping is documented
+ * in ZWRT's 742-net-phy-motorcomm-yt8821-support.patch (a73ee058) and
+ * confirmed on actual VID 01080281: 0x0630 -> 0x1e00 lights LED0 at 2.5G.
+ * Access the extended registers under the PHY MDIO page lock.
+ */
+static int fxm6000_yt8821_led_read(struct phy_device *phydev, u16 reg)
+{
+	int ret = __phy_write(phydev, 0x1e, reg);
+
+	return ret < 0 ? ret : __phy_read(phydev, 0x1f);
+}
+
+static int fxm6000_yt8821_led_write(struct phy_device *phydev, u16 reg,
+				   u16 val)
+{
+	int ret = __phy_write(phydev, 0x1e, reg);
+
+	return ret < 0 ? ret : __phy_write(phydev, 0x1f, val);
+}
+
+static void fxm6000_yt8821_led_init(struct phy_device *phydev)
+{
+	const u16 general_reg = 0xa00b, led0_reg = 0xa00c;
+	const u16 force_mask = GENMASK(2, 0), link_activity = 0x1e00;
+	int page, general, led0, ret;
+
+	if (!phydev->drv || phydev->drv->phy_id != 0x4f51ea19U ||
+	    phydev->phy_id != 0x4f51ea19U || phydev->mdio.addr != 5)
+		return;
+
+	page = phy_select_page(phydev, 0);
+	ret = page;
+	if (page < 0)
+		goto restore_page;
+
+	general = fxm6000_yt8821_led_read(phydev, general_reg);
+	led0 = fxm6000_yt8821_led_read(phydev, led0_reg);
+	if (general < 0 || led0 < 0) {
+		ret = general < 0 ? general : led0;
+		goto restore_page;
+	}
+
+	/* Clear only LED0 force bits; preserve LED1/2 and polarity. */
+	ret = fxm6000_yt8821_led_write(phydev, general_reg,
+				       general & ~force_mask);
+	if (!ret)
+		ret = fxm6000_yt8821_led_write(phydev, led0_reg, link_activity);
+	if (!ret &&
+	    (fxm6000_yt8821_led_read(phydev, general_reg) !=
+	     (general & ~force_mask) ||
+	     fxm6000_yt8821_led_read(phydev, led0_reg) != link_activity))
+		ret = -EIO;
+	if (ret) {
+		fxm6000_yt8821_led_write(phydev, led0_reg, led0);
+		fxm6000_yt8821_led_write(phydev, general_reg, general);
+	}
+
+restore_page:
+	ret = phy_restore_page(phydev, page, ret);
+	if (ret)
+		phydev_warn(phydev, "FXM6000 LED0 setup failed: %d\n", ret);
+}
+
 static int zx279132_detect_rtl822x_sds_mode(struct phy_device *phydev, int speed,
 					    int cur_sds_mode)
 {
@@ -2536,16 +2888,23 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 	int speed = (phydev->speed == SPEED_UNKNOWN) ? SPEED_1000 : phydev->speed;
 	int duplex = (phydev->duplex == DUPLEX_UNKNOWN) ? DUPLEX_FULL : phydev->duplex;
 	bool pcs_up = zx279132_port_pcs_up(zp, NULL);
+	bool yt8821 = fxm6000_yt8821_port(zp, phydev);
 
-	opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
-	if (opt >= 0 && (opt & 0x3f) != 0) {
-		zx279132_rtl822x_serdes_setup(phydev, false);
-		msleep(20);
-		force_reconfig = true;
+	if (yt8821) {
+		/* Motorcomm force-BX host stays 2.5G/full at any copper speed. */
+		speed = SPEED_2500;
+		duplex = DUPLEX_FULL;
+		sds_mode = ZX_RTL822X_SDS_2500BASEX;
+	} else {
+		opt = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x697a);
+		if (opt >= 0 && (opt & 0x3f) != 0) {
+			zx279132_rtl822x_serdes_setup(phydev, false);
+			msleep(20);
+			force_reconfig = true;
+		}
+		sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, phydev->speed,
+							    zp->cur_sds_mode);
 	}
-
-	sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, phydev->speed,
-						    zp->cur_sds_mode);
 
 	if (!force_reconfig &&
 	    zp->cur_sds_mode == sds_mode &&
@@ -2557,7 +2916,7 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 						BIT(0), 0);
 			zx279133_chip201_modify(eth, CHIP201_XMAC_REG(3, 0x000),
 						BIT(0), 0);
-			zx279133_chip201_update_shaper(zp, speed);
+			zx279133_chip201_update_shaper(zp, yt8821 ? phydev->speed : speed);
 		} else {
 			void __iomem *xmac = eth->nppt + ZX_NPPT_XMAC_BASE(zp->mac_id);
 
@@ -2572,7 +2931,7 @@ static void zx279132_xmac_apply_link(struct zx279132_port *zp,
 	if (zp->miniolt_tpid && eth->has_chip201) {
 		zx279133_chip201_xmac3_config(eth, sds_mode, speed, duplex,
 					      true);
-		zx279133_chip201_update_shaper(zp, speed);
+		zx279133_chip201_update_shaper(zp, yt8821 ? phydev->speed : speed);
 	} else {
 		zx279132_xmac_hw_config(eth, zp->mac_id, sds_mode, speed,
 					duplex, true);
@@ -2617,8 +2976,8 @@ static void zx279132_xmac_pcs_work(struct work_struct *work)
 		}
 	}
 
-	sds_mode = zx279132_detect_rtl822x_sds_mode(phydev, zp->speed,
-						    zp->cur_sds_mode);
+	sds_mode = fxm6000_yt8821_port(zp, phydev) ? ZX_RTL822X_SDS_2500BASEX :
+		   zx279132_detect_rtl822x_sds_mode(phydev, zp->speed, zp->cur_sds_mode);
 	pcs_up = zx279132_port_pcs_up(zp, &raw_pcs);
 
 	if (sds_mode != zp->cur_sds_mode) {
@@ -3416,8 +3775,15 @@ static int zx279132_open(struct net_device *ndev)
 			netdev_err(ndev, "failed to find PHY %pOF\n", zp->phy_np);
 			return -ENODEV;
 		}
+		if (of_machine_is_compatible("cmcc,fxm6000-spinand") && zp->port_idx == 0 &&
+		    (!fxm6000_yt8821_port(zp, phydev) || !phydev->drv ||
+		     phydev->drv->phy_id != 0x4f51ea19U)) {
+			put_device(&phydev->mdio.dev);
+			return -ENODEV;
+		}
 		__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->host_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->host_interfaces);
+		if (!fxm6000_yt8821_port(zp, phydev))
+			__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->host_interfaces);
 		ret = phy_connect_direct(ndev, phydev, zx279132_adjust_link,
 					 zp->phy_mode);
 		put_device(&phydev->mdio.dev);
@@ -3428,7 +3794,10 @@ static int zx279132_open(struct net_device *ndev)
 		}
 		phy_resume(phydev);
 		msleep(20);
-		zx279132_rtl822x_init(phydev);
+		if (fxm6000_yt8821_port(zp, phydev))
+			fxm6000_yt8821_led_init(phydev);
+		else
+			zx279132_rtl822x_init(phydev);
 	} else {
 		phydev = of_phy_connect(ndev, zp->phy_np, zx279132_adjust_link,
 					0, zp->phy_mode);
@@ -3766,6 +4135,9 @@ static int zx279132_register_ports(struct zx279132_eth *eth)
 		if (of_property_read_u32(port_np, "reg", &reg) ||
 		    reg >= ZX_NR_PORTS)
 			continue;
+		if (of_machine_is_compatible("cmcc,fxm6000-spinand") && reg == 0 &&
+		    !eth->has_chip201)
+			continue;
 
 		ndev = alloc_etherdev(sizeof(*zp));
 		if (!ndev) {
@@ -4003,6 +4375,11 @@ static int zx279132_eth_probe(struct platform_device *pdev)
 			ret = PTR_ERR(eth->chip201_reset);
 			goto err_napi;
 		}
+		/* FXM6000 SPI-NAND: independent verified Ethernet companion;
+		 * no reset GPIO or optical / mini-OLT initialization. */
+		if (of_machine_is_compatible("cmcc,fxm6000-spinand") &&
+		    eth->ssp0 && !eth->chip201_reset)
+			fxm6000_external_identity(eth, pdev);
 		if (eth->ssp0 && eth->xpcs && eth->serdes && eth->chip201_reset) {
 			ret = zx279133_chip201_init(eth);
 			if (ret) {

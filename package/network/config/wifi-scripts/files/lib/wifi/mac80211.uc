@@ -6,6 +6,8 @@ import { board_wlan } from 'wifi.utils';
 const bands_order = [ "60G", "6G", "5G", "2G" ];
 const htmode_order = [ "EHT", "HE", "VHT", "HT" ];
 
+/* FXM6000 RAM bring-up: never auto-publish a default AP. */
+let fxm6000_probe = trim(readfile("/tmp/sysinfo/board_name") ?? "") == "cmcc,fxm6000-spinand";
 let wlan = board_wlan();
 if (!wlan)
 	exit(0);
@@ -137,9 +139,11 @@ set ${si}.mode='ap'
 set ${si}.ssid='${defaults?.ssid || "ImmortalWrt"}'
 set ${si}.encryption='${defaults?.encryption || encryption}'
 set ${si}.key='${defaults?.key || ""}'
-set ${si}.disabled='0'
+set ${si}.disabled='${fxm6000_probe ? 1 : 0}'
 
 `);
+		if (fxm6000_probe)
+			print(`set ${s}.disabled='1'\n`);
 		config[name] = {};
 		commit = true;
 	}
